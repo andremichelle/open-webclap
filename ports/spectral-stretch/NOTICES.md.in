@@ -1,0 +1,21 @@
+# Spectral Stretch for WebCLAP
+
+Spectral Stretch is a spectral time-stretch, pitch-shift and freeze effect by Kanaris, built on his own per-partial
+sine engine: every input partial is tracked and resynthesised at another speed, pitch or grid, with a spectrograph
+of what it hears.
+
+- Spectral Stretch (desktop plugin): https://github.com/kaiartikkas/SpectralStretch
+- This port, and the complete source of this bundle: @SOURCE_URL@
+  Build it with `scripts/build-spectral-stretch.sh`, which fetches every dependency below at the commit named here.
+
+## License
+
+The bundle as a whole is licensed under the **GNU Affero General Public License, version 3** (`LICENSE`).
+
+The engine and the editor are AGPL-3.0. Both modules contain the JUCE framework, used under the AGPL-3.0, so
+`module.wasm` and `ui/ui.wasm` are AGPL-3.0.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the licenses for details.
+
+@JUCE_BUNDLED@

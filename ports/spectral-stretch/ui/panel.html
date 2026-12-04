@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Spectral Stretch</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500&display=swap">
+    <link rel="stylesheet" href="opendaw-page/panel.css">
+    <style>
+        #stage {position: absolute; left: 0; top: 0; transform-origin: 0 0}
+        /* hero + row centred as one group, and the hero columns the same width so the dials are evenly spaced */
+        .card {padding: 5px}
+        .column.stack {justify-content: center; gap: 4px}
+        /* the name above the knob and the value below it, both always shown */
+        .control {gap: 1px}
+        .control .label, .control .readout {font-size: 9px; line-height: 10px; height: 10px}
+        .control .readout {position: static; transform: none; opacity: 1; color: var(--value)}
+        .control.active .label {visibility: visible}
+        .parameter.toggle {cursor: pointer}
+        .parameter.toggle .track {width: 24px; height: 12px; border-radius: 6px; background: var(--track);
+            position: relative; flex: none}
+        .parameter.toggle.on .track {background: var(--blue)}
+        .parameter.toggle .thumb {position: absolute; top: 1px; left: 1px; width: 10px; height: 10px;
+            border-radius: 5px; background: var(--value)}
+        .parameter.toggle.on .thumb {left: 13px}
+    </style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="opendaw-page/panel.js"></script>
+<script>
+    // openDAW's device panel: the core view. A display (partial spectrogram + the input buffer's playhead and the
+    // engine's speed lock) and the controls, at the desktop editor's tiers, related controls beside each other.
+    const SCREEN_W = 110, SCREEN_H = 160
+    const SPEC_H = 114                 // the spectrogram, the buffer strip below it
+    const F_MIN = 5              // the desktop spectrograph's axis floor (UiSpectroTrace.h)
+    const FLOOR_DB = -90, TOP_DB = 0   // its colour-map floor
+    const LOCK_COLOUR = "hsl(35, 92%, 60%)"
+
+    // the controls: key -> parameter name and (for steps) its labels. Sizes follow UiControlSpec.
+    const PARAMS = {
+        speed: {param: "speed", label: "Speed"},
+        refractor: {param: "refractor", label: "Refractor"},
+        cutoff: {param: "cutoff", label: "Cutoff"},
+        limiter: {param: "sineLimiterThreshold", label: "Limiter"},
+        pitch: {param: "pitch", label: "Pitch"},
+        grid: {param: "pitchQuant", label: "Grid"},
+        release: {param: "release", label: "Release"},
+        hold: {param: "timeQuant", label: "Hold", quantize: 12},
+        interp: {param: "interpolationMode", label: "Interp", kind: "steps", labels: ["Hold", "Linear", "Cubic"]},
+        enabled: {param: "enabled", label: "Enabled", kind: "steps", labels: ["Off", "On"]},
+        bank: {param: "bankSize", label: "Bank", kind: "steps",
+            labels: ["2", "4", "8", "16", "32", "64", "128", "256", "512"]}
+    }
+
+    // --- the display ---------------------------------------------------------------------------------------------
+    const spectro = document.createElement("canvas")
+    spectro.width = SCREEN_W
+    spectro.height = SPEC_H
+    const spectroCtx = spectro.getContext("2d")
+    let lastTime = NaN
+    let readPos = 0, writeCount = 0, lagMax = 0, latency = 0, effSpeed = 0, sampleRate = 48000
+    let settledSpeed = 0, settledAt = 0
+
+    // the engine's partial level, white -> blue -> clear (the amplitude of each partial)
+    const levelOf = amp => {
+        const db = 20 * Math.log10(Math.max(1e-7, amp))
+        return Math.min(1, Math.max(0, (db - FLOOR_DB) / (TOP_DB - FLOOR_DB)))
+    }
+    const colourOf = level => {
+        const alpha = Math.min(1, level * 1.8)
+        const white = Math.max(0, (level - 0.55) / 0.45)
+        const r = Math.round(56 + (255 - 56) * white), g = Math.round(184 + (255 - 184) * white)
+        return `rgba(${r}, ${g}, 255, ${alpha.toFixed(3)})`
+    }
+    const topHz = () => Math.min(0.49 * sampleRate, 20000)
+    const rowOf = hz => SPEC_H - Math.log(Math.max(F_MIN, Math.min(topHz(), hz)) / F_MIN)
+        / Math.log(topHz() / F_MIN) * SPEC_H
+
+    const pushPartials = (view, base) => {
+        const count = view.getUint16(base + 1, true)
+        let at = base + 3
+        spectroCtx.globalCompositeOperation = "copy"
+        spectroCtx.drawImage(spectro, -1, 0)
+        spectroCtx.globalCompositeOperation = "source-over"
+        spectroCtx.clearRect(SCREEN_W - 1, 0, 1, SPEC_H)
+        for (let index = 0; index < count && at + 25 <= view.byteLength; index++, at += 25) {
+            const hz = view.getFloat32(at + 16, true), amp = view.getFloat32(at + 20, true)
+            const level = levelOf(amp)
+            if (level <= 0.02) continue
+            spectroCtx.fillStyle = colourOf(level)
+            spectroCtx.fillRect(SCREEN_W - 1, Math.round(rowOf(hz)) - 1, 1, 3)
+        }
+    }
+
+    const frame = (type, view) => {
+        if (type === 64) {                       // partials: [seek u8][count u16][lines 25]
+            if (view.byteLength >= 7) pushPartials(view, 4)
+        } else if (type === 65) {                // waveform / buffer metadata
+            if (view.byteLength < 70) return
+            sampleRate = view.getFloat64(14, true) || 48000
+            lagMax = view.getFloat64(22, true)
+            readPos = view.getFloat64(30, true)
+            effSpeed = view.getFloat64(38, true)
+            writeCount = Number(view.getBigInt64(46, true))
+            latency = view.getInt32(10, true)
+        }
+    }
+
+    const draw = (context, width, height, panel) => {
+        context.clearRect(0, 0, width, height)
+        context.drawImage(spectro, 0, 0, width, SPEC_H)
+
+        // the input buffer and its playhead
+        const top = SPEC_H + 8, barH = 22
+        const x0 = 2, x1 = width - 2, mid = top + barH / 2
+
+        context.strokeStyle = OpenDAWPanel.ink(0.16)
+        context.lineWidth = 1
+        context.beginPath()
+        context.moveTo(x0, mid + 0.5)
+        context.lineTo(x1, mid + 0.5)
+        context.stroke()
+
+        if (lagMax > 0 && writeCount > 0) {
+            const filled = Math.min(1, writeCount / lagMax)
+            context.fillStyle = OpenDAWPanel.ink(0.32)
+            context.fillRect(x0, mid - 2, Math.max(0, (x1 - x0) * filled), 4)
+        }
+
+        // The engine clamps the playhead when the buffer cannot follow the dial (at the newest edge it runs at
+        // 100 %). The dial's own motion must not be a warning: only once the speed has settled do we compare the
+        // effective advance with the requested one.
+        const requestedNorm = panel.value("speed")
+        const requested = -4 + requestedNorm * 8          // -4..4, 1 = 100 %
+        if (Math.abs(requestedNorm - settledSpeed) > 0.004) {
+            settledSpeed = requestedNorm
+            settledAt = panel.time
+        }
+        const settled = panel.time - settledAt > 0.35
+        const locked = settled && Math.abs(requested) > 0.02 && Math.abs(effSpeed - requested) > 0.12
+
+        if (lagMax > 0) {
+            const start = writeCount - lagMax
+            const fraction = Math.min(1, Math.max(0, (readPos - start) / lagMax))
+            const x = x0 + (x1 - x0) * fraction
+            context.strokeStyle = locked ? LOCK_COLOUR : "hsl(0, 0%, 100%)"
+            context.lineWidth = 2
+            context.beginPath()
+            context.moveTo(x, top + 2)
+            context.lineTo(x, top + barH - 2)
+            context.stroke()
+        }
+
+        OpenDAWPanel.caption(context, "BUFFER", x0, top - 1, "left")
+        if (locked) {
+            context.save()
+            context.font = "7px Rubik, sans-serif"
+            context.textAlign = "right"
+            context.fillStyle = LOCK_COLOUR
+            context.fillText(`100% LOCKED`, x1, top - 1)
+            context.restore()
+        }
+    }
+
+    const panel = OpenDAWPanel.kitPanel({
+        width: 472,
+        screen: SCREEN_W,
+        edit: "Advanced mode",
+        params: PARAMS,
+        layout: [
+            {stack: [["speed", "L"], "interp"], width: 78},
+            {stack: [["refractor", "L"], {toggle: "enabled"}], width: 78},
+            {stack: [["cutoff", "L"], "bank"], width: 78},
+            {stack: [["pitch", "M"], ["grid", "M"], ["limiter", "M"]]},
+            {stack: [["release", "M"], ["hold", "M"]]}
+        ],
+        draw,
+        onFrame: frame
+    })
+
+</script>
+</body>
+</html>
