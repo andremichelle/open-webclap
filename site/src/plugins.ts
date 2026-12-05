@@ -140,6 +140,15 @@ export const Plugins: ReadonlyArray<PluginEntry> = [
         credit: "https://github.com/Wamphyre/oXygen", source: port("oxygen"), license: "BSD-3-Clause (AGPL-3.0 as built)"
     },
     {
+        id: "spectral-stretch", name: "Spectral Stretch", kind: "audio-fx",
+        description: "Spectral time stretch, pitch shift and freeze: tracks the input as a bank of sine partials and " +
+            "resynthesises them at another speed, pitch or grid, with a spectrograph of what it hears",
+        clapId: "studio.opendaw.commons.spectral-stretch",
+        archive: "build/spectral-stretch/spectral-stretch.wclap.tar.gz", build: "scripts/build-spectral-stretch.sh",
+        credit: "https://github.com/kaiartikkas/SpectralStretch", source: port("spectral-stretch"),
+        license: "AGPL-3.0", panel: true
+    },
+    {
         id: "wet-chorus", name: "WetChorus", kind: "audio-fx",
         description: "Bucket-brigade stereo chorus after a 1970s guitar combo, a demo of openDAW's device panel",
         clapId: "studio.opendaw.commons.wet-chorus",
