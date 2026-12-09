@@ -337,7 +337,12 @@ class SpectralEngine
 {
 public:
     // ---- tuning constants -------------------------------------------------
-    static constexpr int    kMaxPartials   = 512;
+    // Bank cap (the model size). 512 is the default; 1024/2048 carry the extra
+    // partials a large FFT resolves on dense material. Every per-slot array is sized by this
+    // cap; the bank only renders the live prefix (loopCount), so a larger cap costs nothing
+    // when the material does not fill it.
+    static constexpr int    kMaxPartials   = 2048;
+    static constexpr int    kDefaultBankSize = 512;
     // Glide/smooth split every analysis hop into this many constant-increment
     // sub-blocks. Every supported hop is N/32 with N a power of two >= 512, so hop is always
     // a multiple of 8; the boundary check in renderSample is exact.
@@ -448,10 +453,20 @@ public:
     static constexpr float  kGateSmearSeconds = 0.08f;
     // Stereo image lock: time constant of the per-partial one-pole that averages the
     // measured L/R relative phase before it is imposed on the (unlocked) rotors at speed != 1.
-    // ~5 ms (a few hops; about the short analysis window) is long enough to average the
-    // per-hop phase-estimate noise of the two channels' independent peak measurements and
-    // short enough to follow a moving image on drum loops (a slower average measured worse).
-    static constexpr float  kImageSmearSeconds = 0.005f;
+    // A one-pole must average the per-hop phase-estimate noise of the two channels'
+    // independent peak measurements without lagging a moving image. The optimum depends on
+    // the band: the low bass is stable, so it averages over ~30 ms; the mid follows the drum
+    // image at ~15 ms; the high band is short-lived and must follow at ~5 ms. The values are
+    // in CONTENT time (the coefficient divides by the playback speed), so a 200 % render
+    // averages less wall time and a 50 % render more, which keeps the image statistics tied
+    // to the material rather than to the play rate.
+    static constexpr float  kImageSmearLow = 0.03f;
+    static constexpr float  kImageSmearMid = 0.015f;
+    static constexpr float  kImageSmearHigh = 0.005f;
+    // A held tick's measured phase/image correction is applied through the rotor increment
+    // over at most this many held hops (fewer when the hold period is shorter). Two hops is
+    // enough to keep the waveform continuous while still landing the correction promptly.
+    static constexpr int    kHoldImageSpreadHops = 2;
     // Shared-pair amplitude gate for the step-8b image lock. The lock imposes the measured
     // L/R relative phase, which is meaningful only when both channels really carry the same
     // partial. A hard-panned line leaves a weak leakage/estimate in the other channel, and
@@ -466,10 +481,16 @@ public:
     // is crossed in less than one hop by a normal pitch LFO, so the one-hop lock correction
     // (delta = lockW * e / hop) steps in/out and is audible as a click at every zero crossing.
     // 15 ms spreads it over ~11 hops. At the defaults (pitch 0, speed 1, refractor 0) the
-    // target is a constant 1 and the one-pole is exactly 1, so the default render is
-    // bit-identical; a constant pitch setting is seeded on the first locked hop, so it is
-    // reproduced exactly too (the speed/refractor terms are not smoothed).
+    // targets are a constant 1 and the one-poles are exactly 1, so the default render is
+    // bit-identical; a constant pitch/speed setting is seeded on the first locked hop, so it
+    // is reproduced exactly too (the refractor term is not smoothed).
     static constexpr float  kLockSmearSeconds = 0.015f;
+    // When the unit-speed lock is ramping (a moving speed crossing |1|, or the playhead
+    // clamping to 1.0x), the accumulated phase error can be large. Cap the lock's phase
+    // correction rate so it is corrected as a short glide instead of a one-hop phase jump:
+    // the rotor's temporary frequency offset stays below this. The cap only applies while
+    // ch.lockSSmooth < 1, so the default speed-1 render (where it is exactly 1) is untouched.
+    static constexpr float  kLockMaxRateHz = 50.0f;
     // Phase decorrelation: per-hop jitter half-width (radians) at depth 1. Coherent structures
     // (a click spike, a tone's in-band energy) lose level ~(1 - (sin j / j)^2), so j is capped
     // where that stays inside the ~1 dB energy budget: j = 0.8 rad -> -0.95 dB at full depth.
@@ -581,6 +602,21 @@ public:
     // Matched pairs whose q one-pole was updated while the amplitude gate skipped their
     // phase write (test-only). A warm count > 0 proves the state stays current through a skip.
     uint64_t getImageLockQWarmSkippedForTest() const noexcept { return imageLockQWarmSkipped; }
+    // Per-band (0 = <150 Hz, 1 = 150 Hz..1 kHz, 2 = >1 kHz) coverage of the image lock:
+    // rendered peaks in each channel, matched pairs, and the amplitude gate's verdict.
+    // Test-only; the counts never affect the audio.
+    void getImageLockBandCountsForTest (uint64_t peaks[2][3], uint64_t matched[3],
+                                        uint64_t applied[3], uint64_t skipped[3]) const noexcept
+    {
+        for (int c = 0; c < 2; ++c)
+            for (int b = 0; b < 3; ++b) peaks[c][b] = imageLockPeaks[c][b];
+        for (int b = 0; b < 3; ++b)
+        {
+            matched[b] = imageLockMatched[b];
+            applied[b] = imageLockBandApplied[b];
+            skipped[b] = imageLockBandSkipped[b];
+        }
+    }
     // The largest image phase correction of one hop, with the state that produced it
     // (test-only; enabled with setImageLockTraceForTest). The correction is applied as a
     // ramp over the coming hop, so it is not a rotor state step: `stepRad` is the applied
@@ -678,7 +714,15 @@ public:
         diagForceLock = forceLock;
         diagNearCutExtraBins = nearCutExtraBins;
     }
-    void setHopTapForTest (bool on) noexcept { diagHopTap = on; }
+    void setHopTapForTest (bool on);
+    // Read-only analysis counters for the offline bank-size table: the live partials the
+    // bank renders (what takeSpectrumView reports) and the candidate local maxima the last
+    // hop's scan measured before the bank cap was applied. Pure reads, no allocation.
+    int getLivePartialCountForTest (int channel) const noexcept;
+    int getCandidatePeakCountForTest (int channel) const noexcept;
+    // Bytes held by the hop-rate display ring (frames x lines per frame). The ring stores a
+    // bounded per-channel selection, not the whole bank, so this stays ~5 MB at bank 2048.
+    size_t getPartialFrameMemoryBytesForTest() const noexcept;
 
     // ------------------------------------------------------------------ audio
     // Call once per sample, BEFORE renderSample / delayedDry.
@@ -736,6 +780,12 @@ private:
         // the endpoints of the Interpolation; renderFreq is the interpolated
         // value the rotor actually plays. Cleared by resetSynth.
         std::vector<float> frameFreq, frameFreqPrev;
+        // Pending phase correction (radians) per slot for the frame-hold path. A tick's
+        // measured phase/image correction is applied through the rotor increment over the
+        // held hops that follow (imgCorrHopsLeft slices), not as a rotor-state write, so the
+        // rendered waveform stays continuous while the model steps.
+        std::vector<float> imgCorr;
+        int imgCorrHopsLeft = 0;
         std::vector<uint8_t> alive, matched;
         // Dying slots: a tracked partial that lost its measured peak while release > 0. It
         // stays alive/rendered/tapped, keeps its rotor phase and its last reliable rendered
@@ -793,6 +843,9 @@ private:
         // Step-8 staging: a channel's step-1..7 peak list while the other channel is
         // analysed (the pk* arrays are shared scratch).
         int npPeaks = 0;
+        // Candidate local maxima the last hop's scan measured before the bank cap
+        // (diagnostic read only; >= npPeaks when the cap bound).
+        int lastCandidatePeaks = 0;
         std::vector<float> stFreq, stAmp, stCr, stCi, stGate, stGrid;
         std::vector<float> stEnvGain;
         std::vector<int>   stBand, stSlot;
@@ -836,11 +889,13 @@ private:
         // change; comparing both avoids imposing the new birth's absolute phase in one hop.
         std::vector<int> imgSinceWrite, imgRefSlot;
         std::vector<uint32_t> imgRefBirth;
-        // Per-channel one-pole-smoothed pitch-lock factor lockP (see updateRotors).
-        // The first hop that applies a lock seeds it from that hop's target, so a constant
-        // pitch setting reproduces the original render exactly.
+        // Per-channel one-pole-smoothed pitch-lock factor lockP and unit-speed factor lockS
+        // (see updateRotors). The first hop that applies a lock seeds each from that hop's
+        // target, so a constant pitch/speed setting reproduces the original render exactly.
         float lockPSmooth = 1.0f;
         bool  lockPInit = false;
+        float lockSSmooth = 1.0f;
+        bool  lockSInit = false;
     };
 
     // EngineCore.cpp
@@ -858,6 +913,7 @@ private:
     // returns immediately (the one-hop path is bit-identical).
     void applyReleaseStage (Channel& ch, const Params& p);
     void publishPartialFrame (double center) noexcept;   // hop-rate UI tap
+    void allocatePartialFrameStorage();   // (re)creates the hop-rate ring for the tap mode
     void copyRange (const Channel& ch, int64_t start, int count, float* dst) const noexcept;
     void loadFrameN (const Channel& ch, double center, int n, const float* win, float* dst, Interp interp);
 
@@ -883,10 +939,21 @@ private:
     float lrCorrelation() const noexcept;
     void stagePeaks (Channel& ch, int np);
     void restorePeaks (Channel& ch);
+    // One-to-one stereo peak pairing by MUTUAL nearest frequency. Both peak lists are
+    // ascending, so a two-pointer pass finds each peak's nearest partner in the other list;
+    // a pair is kept only when the choice is mutual. Fills pairA[i] / pairB[j] with the
+    // partner index or -1 and returns the pair count. A greedy merge with a fixed tolerance
+    // can pair a peak with a neighbour that itself prefers another peak, which in dense
+    // high-frequency content puts two different partials on one frequency (and on one image
+    // phase); mutual nearest cannot.
+    int matchStereoPeaks (const Channel& a, const Channel& b, float tolScale = 1.0f,
+                          bool greedy = false);
     void coupleStereoFrequencies (Channel& a, Channel& b, const Params& p);   // caller: stereoFixApplies
     // step 8b: impose the measured (time-smoothed) L/R relative phase of matched
     // partials on the free-running rotors, so the stereo image survives a non-unit speed.
     void lockStereoImage (Channel& ref, Channel& dst, const Params& p);   // caller: stereoFixApplies
+    int pairA[kMaxPartials] = {};   // matchStereoPeaks scratch (ref -> dst index / -1)
+    int pairB[kMaxPartials] = {};   // matchStereoPeaks scratch (dst -> ref index / -1)
     int  pickPeaks();
     // step 3: keep `bankSize` of `np` detected peaks with the per-octave
     // distribution described at kQuotaBands; the dropped peaks' power is summed
@@ -987,6 +1054,12 @@ private:
     int64_t outCount = 0;
     double readPos = 0.0;
     double effSpeed = 1.0;
+    // Signed rotor direction, +1 forward / -1 reverse. Crossing speed 0 reverses the
+    // playhead; the flip conjugates every rotor state before rotating the other way, which
+    // leaves the rendered real signal exactly continuous (see renderSample). This weight is
+    // the current sign and is applied to the rotor rotation angle.
+    float dirWeight = 1.0f;
+    bool  dirInit = false;
     double maxZoneSeconds = 30.0;   // playback look-back horizon (kept stable across re-prepares)
     double lagMax = 0.0;
     int hopCounter = 0;
@@ -1016,12 +1089,21 @@ private:
     uint64_t imageLockApplied = 0, imageLockSkipped = 0;
     uint64_t imageLockQWarmSkipped = 0;
     uint64_t imageLockRatioHist[10] = {};
+    // Per-band (low/mid/high at 150/1000 Hz) coverage of the image lock: rendered peaks per
+    // channel, matched pairs, and the pairs the amplitude gate admitted/skipped. Test-only.
+    uint64_t imageLockPeaks[2][3] = {};
+    uint64_t imageLockMatched[3] = {};
+    uint64_t imageLockBandApplied[3] = {};
+    uint64_t imageLockBandSkipped[3] = {};
     bool diagImageLockTrace = false;
     ImageLockTraceEvent imageLockWorst;
     std::vector<ImageLockTraceEvent> imageLockWrites;
 
     int seed = 42;
-    int bankSize = kMaxPartials;
+    int bankSize = kDefaultBankSize;
+    // Candidate peak count of the last pickPeaks() call (before the bank cap). Stored per
+    // channel by analyseFrame for the offline diagnostic; never read by the audio path.
+    int lastPickCount = 0;
     float residual = 0.0f;
     bool closePairTestOff = false;   // offline A/B only, see setClosePairResolutionForTest
     // Diagnostic-only switches, see setDiagClickSwitchesForTest. Never read by a control.
@@ -1204,14 +1286,25 @@ private:
     // audio thread and read by the message thread under the plugin's engine lock, so the
     // ring itself needs no atomics. Each frame holds the live partials at ~250 Hz wall time;
     // the UI interpolates them at its fixed content-time column grid.
+    //
+    // The frame stores a bounded per-channel selection (the strongest lines) instead of the
+    // whole bank, so the ring stays small at the raised bank cap. The diagnostic hop tap
+    // (setHopTapForTest) sizes the lines to the full bank, because the offline per-hop
+    // statistics must see every live partial; that path is test-only and never runs in the
+    // plugin.
     struct PartialFrame
     {
         double time = 0.0;
         int count = 0;
-        PartialFrameLine lines[kMaxPartials * kMaxChannels];
+        PartialFrameLine* lines = nullptr;   // points into the flat storage below
     };
     static constexpr int kPartialFrameCapacity = 192;   // ~0.77 s at 250 Hz
+    static constexpr int kPartialFrameDisplayLines = 512;   // per channel
     std::unique_ptr<PartialFrame[]> partialFrames;
+    std::unique_ptr<PartialFrameLine[]> partialFrameLines;   // flat: capacity x line cap
+    int partialFrameLineCap = 0;          // lines per frame (channels x per-channel cap)
+    int partialFrameLinesPerChannel = 0;  // display selection cap, or kMaxPartials for the tap
+    std::vector<PartialFrameLine> publishScratch;   // display-selection scratch (audio thread)
     uint64_t partialFrameWrite = 0;
     uint64_t partialSeekFrame = 0;   // the write index at the last seek (see getPartialFrameSeekCursor)
     uint64_t partialFrameHop = 0;

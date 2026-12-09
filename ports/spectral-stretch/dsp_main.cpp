@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -25,7 +26,6 @@ struct SpectralPage final : juce::webclap::PageExtension
     std::vector<ss::PartialLineView> frames;
     std::vector<std::uint8_t> bytes;
     bool sentEngine = false;
-    int waveCounter = 0;
 
     void opened() override { sentEngine = false; }
 
@@ -33,11 +33,7 @@ struct SpectralPage final : juce::webclap::PageExtension
     {
         auto& p = static_cast<SpectralStretchAudioProcessor&> (processor);
 
-        if (++waveCounter >= 3)
-        {
-            waveCounter = 0;
-            sendWaveform (p, send);
-        }
+        sendWaveform (p, send);
 
         if (! sentEngine)
         {
@@ -93,6 +89,8 @@ struct SpectralPage final : juce::webclap::PageExtension
     static void sendWaveform (SpectralStretchAudioProcessor& p, const Sender& send)
     {
         const auto snap = p.getWaveformSnapshot();
+        std::vector<float> followMono, followWet;
+        const auto follow = p.getFollowWindow (followMono, &followWet);   // one lock: playhead + live history
         const int total = int (snap.inMin.size());
         if (total <= 0 || snap.inMax.size() != snap.inMin.size())
             return;
@@ -101,7 +99,7 @@ struct SpectralPage final : juce::webclap::PageExtension
         const int step = std::max (1, total / buckets);
 
         std::vector<std::uint8_t> out;
-        out.reserve (64 + std::size_t (buckets) * 16);
+        out.reserve (96 + std::size_t (buckets) * 16 + followMono.size() * 8);
         const auto put = [&out] (const void* data, std::size_t size)
         {
             const auto* bytes = static_cast<const std::uint8_t*> (data);
@@ -115,9 +113,9 @@ struct SpectralPage final : juce::webclap::PageExtension
         put (&latency, 4);
         put (&snap.sampleRate, 8);
         put (&snap.lagMax, 8);
-        put (&snap.readPos, 8);
-        put (&snap.effSpeed, 8);
-        put (&snap.writeCount, 8);
+        put (&follow.readPos, 8);
+        put (&follow.effSpeed, 8);
+        put (&follow.writeCount, 8);
         put (&snap.warmUntilWrite, 8);
         put (&snap.resetEpoch, 8);
 
@@ -154,6 +152,22 @@ struct SpectralPage final : juce::webclap::PageExtension
                 ? snap.wetStart[std::size_t (index * step)] / step : 0;
             put (&start, 8);
         }
+
+        // The live follow window, used by the editor's 60 Hz waveform tick between decimated snapshots.
+        const std::uint16_t followCount = std::uint16_t (std::min<std::size_t> (followMono.size(), 0xffffu));
+        put (&followCount, 2);
+        put (&follow.start, 8);
+        for (std::size_t index = 0; index < followCount; ++index)
+        {
+            const float value = followMono[index];
+            put (&value, 4);
+        }
+        const float missing = std::numeric_limits<float>::quiet_NaN();
+        for (std::size_t index = 0; index < followCount; ++index)
+        {
+            const float value = index < followWet.size() ? followWet[index] : missing;
+            put (&value, 4);
+        }
         send (spectralstretch_webclap::waveform, out.data(), out.size());
     }
 };
@@ -176,7 +190,7 @@ const ClapPluginInfo& getClapPluginInfo()
         "Spectral Stretch",
         "Kanaris",
         "",
-        "0.1.0",
+        "0.2.0",
         "Spectral time stretch, pitch shift and freeze: the input is tracked as a bank of sine partials and "
         "resynthesised at another speed, pitch or grid, with a spectrograph of what it hears.",
         features,

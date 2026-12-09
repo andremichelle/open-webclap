@@ -13,5 +13,6 @@ namespace webdisplay
 {
     void apply (std::uint8_t type, const std::uint8_t* payload, std::size_t size);
     const ss::WaveSnapshot& waveform();
+    ss::FollowWindowInfo follow (std::vector<float>& monoOut, std::vector<float>* wetOut);
     void drain (std::vector<ss::PartialLineView>& out, bool* isSeek);
 }

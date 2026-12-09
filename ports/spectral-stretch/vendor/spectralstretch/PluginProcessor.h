@@ -56,7 +56,7 @@ public:
     int getAppliedFFTSize() const;         // engine.getFFTSize()
     int getEngineHop() const;              // engine.getHopSize()
     int getEngineLatencySamples() const;   // engine.getLatencySamples()
-    int getBankSize() const;               // configured partial count (2..512, the `bankSize` choice)
+    int getBankSize() const;               // configured partial count (2..2048, the `bankSize` choice)
     // The hop divisor choice index (0 = Fine N/64, 1 = Normal N/32, 2 = Coarse N/16)
     // the engine is currently prepared with. Message-thread readout/seam, like appliedFftIndex.
     int getAppliedHopIndex() const noexcept { return appliedHopIndex; }
