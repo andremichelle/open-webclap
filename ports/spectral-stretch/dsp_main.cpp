@@ -168,6 +168,8 @@ struct SpectralPage final : juce::webclap::PageExtension
             const float value = index < followWet.size() ? followWet[index] : missing;
             put (&value, 4);
         }
+        const std::uint8_t followingHost = p.isTransportFollowing() ? 1 : 0;
+        put (&followingHost, 1);
         send (spectralstretch_webclap::waveform, out.data(), out.size());
     }
 };

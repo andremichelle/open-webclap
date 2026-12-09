@@ -5,7 +5,8 @@
 //   waveform  u16 buckets, i32 bucketSize, i32 latency, f64 sampleRate/lagMax/readPos/effSpeed,
 //             i64 writeCount/warmUntilWrite, u64 resetEpoch, then 4 x buckets f32 (inMin, inMax, wetMin, wetMax),
 //             then 2 x buckets i64 (inStart, wetStart), then the live follow window:
-//             u16 count, i64 start, count f32 input, count f32 wet (NaN where the wet does not exist yet)
+//             u16 count, i64 start, count f32 input, count f32 wet (NaN where the wet does not exist yet),
+//             u8 hostTime (the tap is stamped in host time, i.e. FREE RUN is off)
 //   engine    u16 fft, u16 hop, u16 latency — sent once so the header's readout is real
 #pragma once
 

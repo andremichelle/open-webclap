@@ -16,6 +16,7 @@ namespace
     bool pendingSeek = false;
     ss::WaveSnapshot wave;
     std::vector<float> followWet;
+    bool followingHost = false;
 }
 
 void applyWaveform (const std::uint8_t* payload, std::size_t size)
@@ -85,6 +86,10 @@ void applyWaveform (const std::uint8_t* payload, std::size_t size)
         std::memcpy (&wave.followMono[index], cursor, 4);
     for (unsigned index = 0; index < followCount; ++index, cursor += 4)
         std::memcpy (&followWet[index], cursor, 4);
+
+    // the last byte says whether the DSP tap is stamped in host time (FREE RUN off)
+    if (size > std::size_t (cursor - payload))
+        followingHost = *cursor != 0;
 }
 
 void apply (std::uint8_t type, const std::uint8_t* payload, std::size_t size)
@@ -122,6 +127,14 @@ void apply (std::uint8_t type, const std::uint8_t* payload, std::size_t size)
 }
 
 const ss::WaveSnapshot& waveform() { return wave; }
+
+ss::PlaybackInfo playback()
+{
+    // The stand-in engine has no playhead: the DSP module's frame supplies the real metadata.
+    return ss::PlaybackInfo { wave.readPos, wave.writeCount, wave.effSpeed };
+}
+
+bool transportFollowing() { return followingHost; }
 
 ss::FollowWindowInfo follow (std::vector<float>& monoOut, std::vector<float>* wetOut)
 {

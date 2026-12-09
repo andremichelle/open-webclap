@@ -1077,6 +1077,10 @@ ss::WaveSnapshot SpectralStretchAudioProcessor::getWaveformSnapshot() const
 
 ss::PlaybackInfo SpectralStretchAudioProcessor::getPlaybackInfo() const
 {
+#ifdef SPECTRALSTRETCH_UI
+    return webdisplay::playback();
+#endif
+
     // 60 Hz metadata only: the engine lock covers the block, but this is a
     // pure read of the playhead fields (no arrays), so it is cheap enough for every
     // display tick.

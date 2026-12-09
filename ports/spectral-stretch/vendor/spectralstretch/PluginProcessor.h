@@ -3,6 +3,9 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "SpectralEngine.h"
 #include "UiHistory.h"
+#ifdef SPECTRALSTRETCH_UI
+#include "web_display.h"
+#endif
 
 class SpectralStretchAudioProcessor : public juce::AudioProcessor,
                                      private juce::Timer
@@ -115,7 +118,11 @@ public:
     // keeps the analysis/content-time mapping.
     bool isTransportFollowing() const noexcept
     {
+#ifdef SPECTRALSTRETCH_UI
+        return webdisplay::transportFollowing();
+#else
         return transportFollowing.load (std::memory_order_acquire);
+#endif
     }
     // Audible locate to an absolute input sample (clamped to the retained history).
     // Returns false when FREE RUN is off. Fades the wet in from silence after the jump.
