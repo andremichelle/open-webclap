@@ -192,7 +192,7 @@ const ClapPluginInfo& getClapPluginInfo()
         "Spectral Stretch",
         "Kanaris",
         "",
-        "0.2.0",
+        "0.2.1",
         "Spectral time stretch, pitch shift and freeze: the input is tracked as a bank of sine partials and "
         "resynthesised at another speed, pitch or grid, with a spectrograph of what it hears.",
         features,
