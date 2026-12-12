@@ -6,6 +6,7 @@
 
 #include "SpectralEngine.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -48,7 +49,8 @@ void SpectralEngine::allocate (int fftSize)
 
     // Hop-rate partial tap: a compact heap ring of live partials at ~250 Hz.
     // It only exposes state the analysis already computed; no DSP path reads it.
-    partialFrames = std::make_unique<PartialFrame[]> (kPartialFrameCapacity);
+    allocatePartialFrameStorage();
+    publishScratch.resize (static_cast<size_t> (kMaxPartials));
     partialFrameWrite = 0;
     partialSeekFrame = 0;
     partialFrameHop = 0;
@@ -195,6 +197,8 @@ void SpectralEngine::allocate (int fftSize)
         ch->renderFreq.assign (kMaxPartials, 0.0f);   // rendered Hz view field
         ch->frameFreq.assign (kMaxPartials, 0.0f);     // frame-hold endpoints
         ch->frameFreqPrev.assign (kMaxPartials, 0.0f);
+        ch->imgCorr.assign (kMaxPartials, 0.0f);       // pending held phase correction
+        ch->imgCorrHopsLeft = 0;
         ch->prevEffC.assign (kMaxPartials, 0.0f);
         ch->prevEffC2.assign (kMaxPartials, 0.0f);   // cubic glide history
         ch->glideAng.assign (static_cast<size_t> (kMaxPartials * kPitchGlideSegments), 0.0f);
@@ -257,6 +261,23 @@ void SpectralEngine::allocate (int fftSize)
     }
 }
 
+// Hop-rate ring storage. The display path keeps a per-channel selection (the ring then
+// holds ~5 MB at every bank cap); the diagnostic tap must see the full live bank, so its
+// line capacity is kMaxPartials per channel. Called from allocate and from
+// setHopTapForTest (message thread, before rendering).
+void SpectralEngine::allocatePartialFrameStorage()
+{
+    partialFrameLinesPerChannel = diagHopTap ? kMaxPartials
+                                             : std::min (kPartialFrameDisplayLines, kMaxPartials);
+    partialFrameLineCap = partialFrameLinesPerChannel * kMaxChannels;
+    partialFrames = std::make_unique<PartialFrame[]> (kPartialFrameCapacity);
+    partialFrameLines = std::make_unique<PartialFrameLine[]> (
+        static_cast<size_t> (kPartialFrameCapacity) * static_cast<size_t> (partialFrameLineCap));
+    for (int i = 0; i < kPartialFrameCapacity; ++i)
+        partialFrames[static_cast<size_t> (i)].lines =
+            partialFrameLines.get() + static_cast<size_t> (i) * static_cast<size_t> (partialFrameLineCap);
+}
+
 void SpectralEngine::prepare (double sampleRate, int numChannels, int fftSize, double maxZone,
                               int newHopDivisor)
 {
@@ -309,6 +330,7 @@ void SpectralEngine::buildFftChange (int fftSize, int newBankSize, float newResi
     next->bankSize = newBankSize;
     next->residual = newResidual;
     next->hopDivisor = newHopDivisor > 0 ? newHopDivisor : kHopDivisor;
+    next->diagHopTap = diagHopTap;   // an offline tap survives an FFT-size change
     next->prepare (fs, nCh, fftSize, maxZoneSeconds, next->hopDivisor);
     pending = std::move (next);
 }
@@ -367,6 +389,14 @@ void SpectralEngine::resetSynth()
     imageLockWorst = ImageLockTraceEvent();
     imageLockWrites.clear();
     for (auto& h : imageLockRatioHist) h = 0;
+    for (int c = 0; c < 2; ++c)
+        for (int b = 0; b < 3; ++b) imageLockPeaks[c][b] = 0;
+    for (int b = 0; b < 3; ++b)
+    {
+        imageLockMatched[b] = 0;
+        imageLockBandApplied[b] = 0;
+        imageLockBandSkipped[b] = 0;
+    }
     for (int c = 0; c < nCh; ++c)
     {
         auto& ch = *chan[static_cast<size_t> (c)];
@@ -400,6 +430,8 @@ void SpectralEngine::resetSynth()
         std::fill (ch.frameFreqPrev.begin(), ch.frameFreqPrev.end(), 0.0f);
         ch.lockPSmooth = 1.0f;   // re-seed the smoothed pitch-lock factor
         ch.lockPInit = false;
+        ch.lockSSmooth = 1.0f;   // and the smoothed unit-speed factor
+        ch.lockSInit = false;
         std::fill (ch.bandRms.begin(), ch.bandRms.end(), 0.0f);
         std::fill (ch.envSlow.begin(), ch.envSlow.end(), 0.0f);
         std::fill (ch.envBelow.begin(), ch.envBelow.end(), 0);
@@ -408,6 +440,8 @@ void SpectralEngine::resetSynth()
         std::fill (ch.imgSinceWrite.begin(), ch.imgSinceWrite.end(), 0);
         std::fill (ch.imgRefSlot.begin(), ch.imgRefSlot.end(), -1);
         std::fill (ch.imgRefBirth.begin(), ch.imgRefBirth.end(), 0u);
+        std::fill (ch.imgCorr.begin(), ch.imgCorr.end(), 0.0f);
+        ch.imgCorrHopsLeft = 0;
         // the sub-cut tracker restarts with the synthesis state
         ch.lowValid = false;
         ch.lowTick = 0;
@@ -432,6 +466,8 @@ void SpectralEngine::resetSynth()
     sharedLowHz = 0.0f;
     readPos = static_cast<double> (writeCount - 1 - latency);
     effSpeed = 1.0;
+    dirWeight = 1.0f;
+    dirInit = false;
     hopCounter = hop;   // analyse immediately
     combPhase = 0.0f;   // comb sweep restarts with the synthesis state
     // The first hop after a reset (and after a seek, which calls resetSynth) is a
@@ -526,9 +562,25 @@ void SpectralEngine::applyHeldPitch (Channel& ch, const Params& p, float progres
         float sn, cs;
         fastSinCos (kTwoPi * fC, sn, cs);
         ch.bank.rr[ss] = cs;
-        ch.bank.ri[ss] = sn;
+        ch.bank.ri[ss] = sn * dirWeight;   // reverse keeps the increment conjugated
         ch.renderFreq[ss] = f;
+        // A tick's measured phase/image correction is spread over the held hops: rotate this
+        // hop's increment by the remaining slice instead of stepping the rotor state, so the
+        // waveform is continuous and the correction lands by the end of the frame.
+        const float corrLeft = ch.imgCorr[ss];
+        if (ch.imgCorrHopsLeft > 0 && (corrLeft > 0.0f || corrLeft < 0.0f))
+        {
+            const float slice = corrLeft / static_cast<float> (std::max (1, ch.imgCorrHopsLeft));
+            float sn2, cs2;
+            fastSinCos (slice / static_cast<float> (hop), sn2, cs2);
+            const float rr0 = ch.bank.rr[ss], ri0 = ch.bank.ri[ss];
+            ch.bank.rr[ss] = rr0 * cs2 - ri0 * sn2;
+            ch.bank.ri[ss] = rr0 * sn2 + ri0 * cs2;
+            ch.imgCorr[ss] = corrLeft - slice;
+        }
     }
+    if (ch.imgCorrHopsLeft > 0)
+        --ch.imgCorrHopsLeft;
 }
 
 // Per-hop release envelope (the output clock). The frame hold freezes the analysis model,
@@ -649,6 +701,35 @@ void SpectralEngine::renderSample (const Params& p, float* wetOut)
             combPhase = std::fmod (combPhase, kTwoPi);
         }
 
+        // Rotor direction for this hop, from the requested transport direction. Crossing
+        // 0 % reverses the playhead. Flipping only the rotor's rotation sign while keeping
+        // its state would make the output's slope jump (audible click); conjugating every
+        // rotor state and then rotating the other way is EXACTLY continuous in the rendered
+        // real signal (Re(conj z * conj r) == Re(z * r)), so the reversal is click-free and
+        // needs no fade. The first hop after a reset seeds the direction, so a constant speed
+        // is unchanged. Uses the requested speed, not the measured effSpeed: at the
+        // end-of-history clamp effSpeed jumps to exactly +1 while the transport is reverse.
+        {
+            const bool wantReverse = p.speed < 0.0f;
+            if (! dirInit)
+            {
+                dirWeight = wantReverse ? -1.0f : 1.0f;
+                dirInit = true;
+            }
+            else if (wantReverse != (dirWeight < 0.0f))
+            {
+                for (int c = 0; c < nCh; ++c)
+                {
+                    auto& ch = *chan[static_cast<size_t> (c)];
+                    for (auto& z : ch.bank.zi) z = -z;
+                    // Dying slots keep their increment frozen (updateRotors skips them), so
+                    // conjugate it too; live slots recompute theirs this hop.
+                    for (auto& r : ch.bank.ri) r = -r;
+                }
+                dirWeight = wantReverse ? -1.0f : 1.0f;
+            }
+        }
+
         // Default speed and unit-speed-like hops keep the original per-channel
         // order (steps 1-7 -> 8 -> 9), so the default render is bit-identical and costs the
         // same. Only a non-unit speed with correlated playhead content (and no deliberate
@@ -734,6 +815,18 @@ void SpectralEngine::renderSample (const Params& p, float* wetOut)
 
         if (tick)
         {
+            // A tick replaces the held model; any pending phase correction from the previous
+            // frame is superseded (the fresh measurement provides the new target). The new
+            // correction will be spread over the coming held hops.
+            if (holdOn)
+            {
+                for (int c = 0; c < nCh; ++c)
+                {
+                    auto& ch = *chan[static_cast<size_t> (c)];
+                    std::fill (ch.imgCorr.begin(), ch.imgCorr.end(), 0.0f);
+                    ch.imgCorrHopsLeft = std::min (holdPeriodHops, kHoldImageSpreadHops);
+                }
+            }
             const bool stereoFix = (nCh == 2) && stereoFixApplies (p);
             if (!stereoFix)
             {
@@ -876,40 +969,108 @@ void SpectralEngine::advancePlayhead (double speed) noexcept
 }
 
 // Hop-rate UI tap. Called at the end of a hop from renderSample, on the audio
-// thread (which holds the plugin's engine lock). Writes only the read-only ring; no DSP
-// member is modified.
+// thread (which holds the plugin's engine lock). Writes only the read-only ring and its
+// display-selection scratch; no DSP state is modified.
 void SpectralEngine::publishPartialFrame (double center) noexcept
 {
-    if (partialFrames == nullptr)
+    if (partialFrames == nullptr || partialFrameLines == nullptr)
         return;
 
     PartialFrame& f = partialFrames[partialFrameWrite % static_cast<uint64_t> (kPartialFrameCapacity)];
     f.time = center / fs;
     int n = 0;
-    constexpr int cap = kMaxPartials * kMaxChannels;
+    const int cap = partialFrameLineCap;
 
     for (int c = 0; c < nCh; ++c)
     {
         const auto& ch = *chan[static_cast<size_t> (c)];
-        for (int s = 0; s < ch.loopCount && n < cap; ++s)
+
+        if (diagHopTap)
+        {
+            // Offline diagnostic: every live partial, every hop (the frame lines are sized
+            // to the full bank in this mode).
+            for (int s = 0; s < ch.loopCount && n < cap; ++s)
+            {
+                if (ch.alive[static_cast<size_t> (s)] == 0)
+                    continue;
+                const float amp = ch.bank.amp[static_cast<size_t> (s)];
+                const float hz  = ch.renderFreq[static_cast<size_t> (s)];
+                if (hz <= 0.0f) continue;
+                // The hop-rate diagnostic tap keeps silent slots so an external per-hop
+                // statistics reader sees the real alive/birth/death sequence.
+                f.lines[n++] = PartialFrameLine {
+                    partialKey (c, s, ch.birthGen[static_cast<size_t> (s)]), hz, amp,
+                    ch.dying[static_cast<size_t> (s)] != 0,
+                    static_cast<int> (ch.slotGhost[static_cast<size_t> (s)]) };
+            }
+            continue;
+        }
+
+        // Display path: keep the strongest lines of this channel. The bank itself is
+        // unchanged; only the drawn selection is bounded, so the ring stays ~5 MB.
+        int m = 0;
+        for (int s = 0; s < ch.loopCount; ++s)
         {
             if (ch.alive[static_cast<size_t> (s)] == 0)
                 continue;
             const float amp = ch.bank.amp[static_cast<size_t> (s)];
             const float hz  = ch.renderFreq[static_cast<size_t> (s)];
-            if (hz <= 0.0f) continue;
-            // The display tap skips silent slots; the hop-rate diagnostic tap keeps them so an
-            // external per-hop statistics reader sees the real alive/birth/death sequence even
-            // when a slot's amplitude is momentarily at zero.
-            if (amp <= 1.0e-6f && ! diagHopTap) continue;
-            f.lines[n++] = PartialFrameLine {
+            if (hz <= 0.0f || amp <= 1.0e-6f) continue;
+            publishScratch[static_cast<size_t> (m++)] = PartialFrameLine {
                 partialKey (c, s, ch.birthGen[static_cast<size_t> (s)]), hz, amp,
                 ch.dying[static_cast<size_t> (s)] != 0,
                 static_cast<int> (ch.slotGhost[static_cast<size_t> (s)]) };
         }
+        const int keep = std::min (m, partialFrameLinesPerChannel);
+        if (keep < m)
+            std::nth_element (publishScratch.begin(), publishScratch.begin() + keep,
+                              publishScratch.begin() + m,
+                              [] (const PartialFrameLine& a, const PartialFrameLine& b)
+                              { return a.amp > b.amp; });
+        for (int j = 0; j < keep && n < cap; ++j)
+            f.lines[n++] = publishScratch[static_cast<size_t> (j)];
     }
     f.count = n;
     ++partialFrameWrite;
+}
+
+void SpectralEngine::setHopTapForTest (bool on)
+{
+    if (diagHopTap == on)
+        return;
+    diagHopTap = on;
+    if (partialFrames == nullptr)
+        return;
+    // The full-bank tap needs a larger per-frame line capacity. This is an offline,
+    // message-thread switch: never call it while the audio thread is rendering.
+    allocatePartialFrameStorage();
+    partialFrameWrite = 0;
+    partialSeekFrame = 0;
+    partialFrameHop = 0;
+}
+
+int SpectralEngine::getLivePartialCountForTest (int channel) const noexcept
+{
+    if (channel < 0 || channel >= nCh || chan[static_cast<size_t> (channel)] == nullptr)
+        return 0;
+    const auto& ch = *chan[static_cast<size_t> (channel)];
+    int n = 0;
+    for (int s = 0; s < ch.loopCount; ++s)
+        if (ch.alive[static_cast<size_t> (s)] != 0) ++n;
+    return n;
+}
+
+int SpectralEngine::getCandidatePeakCountForTest (int channel) const noexcept
+{
+    if (channel < 0 || channel >= nCh || chan[static_cast<size_t> (channel)] == nullptr)
+        return 0;
+    return chan[static_cast<size_t> (channel)]->lastCandidatePeaks;
+}
+
+size_t SpectralEngine::getPartialFrameMemoryBytesForTest() const noexcept
+{
+    return static_cast<size_t> (kPartialFrameCapacity) * static_cast<size_t> (partialFrameLineCap)
+         * sizeof (PartialFrameLine);
 }
 
 // Reader half of the tap. The caller holds the engine lock, so the audio thread
