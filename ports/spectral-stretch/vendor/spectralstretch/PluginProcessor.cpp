@@ -730,7 +730,14 @@ void SpectralStretchAudioProcessor::processBlock (juce::AudioBuffer<float>& buff
                     {
                         const int64_t drift = hostSamples
                                             - (transportLastSamples + (int64_t) numSamples);
-                        if (drift > (int64_t) numSamples || drift < -(int64_t) numSamples)
+                        // openDAW fragments an automated block at its parameter-update grid; the
+                        // sub-block transport position can sit a little off the contiguous block clock.
+                        // Treat a hop below 50 ms as clock jitter, not a locate: a real locate/loop is
+                        // far larger, and resetting the synth every fragment would pin the playhead.
+                        const int64_t driftTolerance = juce::jmax<int64_t> (
+                            (int64_t) numSamples,
+                            (int64_t) std::llround (preparedSampleRate * 0.05));
+                        if (drift > driftTolerance || drift < -driftTolerance)
                         {
                             snapToLatest = true;                    // locate
                             seekToLatest = true;                    // ... keep the trace
