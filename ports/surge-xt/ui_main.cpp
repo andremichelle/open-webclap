@@ -15,6 +15,8 @@
       - the zoom: sent as a frame when it changes, and asked for at start, so a page that reconnects opens at the
         zoom it had (surge_frames.h). The editor is created once that answer is in, too.
       - modulation routings: a listener on the engine's modulation API sends them as frames (surge_frames.h)
+      - the FX slots switched off: the editor sets the bitmask on its own engine, so it is sent as a frame when it
+        changes (surge_frames.h); one from the DSP side's patch is not sent back
       - the meters: the DSP side sends its VU peaks and load, which go into this engine for the editor to show. As
         long as they arrive, it counts as running audio (Surge's own idle check turns it off when they stop).
       - the skin is Surge's dark one until the user picks another (user settings live in memory, at /user)
@@ -110,6 +112,7 @@ struct App
     ModulationForwarder modulation;
     int lastWidth = 0, lastHeight = 0;
     int32_t sentZoom = -1, keptZoom = -1;
+    int32_t sentFxDisable = 0; // the FX bitmask the DSP side has
     bool zoomAnswered = false;
     double pixelRatio = 1.0, startTime = -1.0;
 };
@@ -182,8 +185,18 @@ void runEngineChores()
         return;
 
     if (synth.patchChanged.exchange (false))
+    {
+        // the whole patch goes over, its FX bitmask with it
+        app->sentFxDisable = synth.storage.getPatch().fx_disable.val.i;
         app->processor->updateHostDisplay (juce::AudioProcessorListener::ChangeDetails()
                                                .withNonParameterStateChanged (true));
+    }
+
+    if (const int32_t mask = synth.storage.getPatch().fx_disable.val.i; mask != app->sentFxDisable)
+    {
+        app->sentFxDisable = mask;
+        app->bridge->sendPluginFrame (surge_webclap::fxDisable, &mask, sizeof (mask));
+    }
 }
 } // namespace
 
@@ -223,7 +236,11 @@ EMSCRIPTEN_KEEPALIVE int wclap_ui_init (double pixelRatio)
     }
 
     app->bridge = std::make_unique<juce::webclap::ProcessorBridge> (*app->processor, sendToHost);
-    app->bridge->onRemoteState = [] { app->processor->surge->patchChanged = false; };
+    app->bridge->onRemoteState = []
+    {
+        app->processor->surge->patchChanged = false;
+        app->sentFxDisable = app->processor->surge->storage.getPatch().fx_disable.val.i;
+    };
 
     app->modulation.send = [] (juce::uint8 type, const void* data, size_t size)
     {

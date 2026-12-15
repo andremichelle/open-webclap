@@ -511,6 +511,17 @@ private:
         if (details.nonParameterStateChanged && origin != Origin::host && hostState != nullptr)
             hostState->mark_dirty (host);
 
+        // Values the plugin changed on its own, without a parameter notification (Surge loads an effect's defaults
+        // and names when its type changes, and a whole patch from the page): the host reads them again, else its
+        // copies stay behind and a project restores them over the state. On the main thread, never in process.
+        if (details.parameterInfoChanged || details.programChanged)
+        {
+            rescanRequested = true;
+
+            if (host->request_callback != nullptr)
+                host->request_callback (host);
+        }
+
         // Latency the host has not been told yet: an active plugin asks for a restart (deactivate, activate)
         if (details.latencyChanged && processor->getLatencySamples() != reportedLatency)
         {
@@ -706,6 +717,9 @@ private:
     void onMainThread()
     {
         pumpMessages();
+
+        if (std::exchange (rescanRequested, false) && hostParams != nullptr && hostParams->rescan != nullptr)
+            hostParams->rescan (host, CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_INFO);
 
         // hosts that call back after every block would get a frame per block, the process fallback sends the rest
         if (pageUpdateRequested && (pageSnapshot || samplesSinceSend == 0 || samplesSinceSend >= extensionInterval))
@@ -1139,6 +1153,7 @@ private:
     std::vector<OutEvent> outEvents;
 
     bool guiCreated = false, pageOpen = false, pageSnapshot = false, pageUpdateRequested = false;
+    bool rescanRequested = false; // the plugin's values changed on their own, rescanned on the main thread
     std::unique_ptr<PageExtension> extension;
     MidiBuffer pageMidi;
     bool extensionUpdateDue = false;

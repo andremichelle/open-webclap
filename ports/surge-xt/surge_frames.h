@@ -17,6 +17,9 @@
                               30 times a second while the page is open. The editor's engine never plays, so these
                               drive its meters, and their arrival tells it audio runs (else Surge's VU meter says
                               "Audio Output Unavailable").
+        fxDisable UI -> DSP   i32 the FX slots switched off (SurgePatch::fx_disable). The editor sets the bitmask on
+                              its own engine, and the host parameter "FX Disable" cannot carry it (its range is all
+                              of int32, which a float rounds to 256 steps), so it crosses here and becomes state.
 */
 
 #pragma once
@@ -33,7 +36,8 @@ enum Frame : juce::webclap::protocol::uint8
     modMute,
     modClear,
     zoom,
-    meters
+    meters,
+    fxDisable
 };
 
 /** What the meters frame carries. */

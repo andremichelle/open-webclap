@@ -56,6 +56,24 @@ struct SurgePage final : juce::webclap::PageExtension
             return; // a view setting, not state
         }
 
+        if (type == fxDisable)
+        {
+            int32_t mask = 0;
+
+            if (p.surge == nullptr || size != sizeof (mask))
+                return;
+
+            std::memcpy (&mask, payload, sizeof (mask));
+            auto& patch = p.surge->storage.getPatch();
+
+            // as the editor's own switch does: the slots that changed reset once (fx_suspend_bitmask)
+            p.surge->fx_suspend_bitmask = patch.fx_disable.val.i ^ mask;
+            patch.fx_disable.val.i = mask;
+            patch.isDirty = true;
+            p.updateHostDisplay (juce::AudioProcessor::ChangeDetails().withNonParameterStateChanged (true));
+            return;
+        }
+
         if (p.surge == nullptr || size < routingSize || (type != modClear && size < sizeof (ModulationFrame)))
             return;
 
