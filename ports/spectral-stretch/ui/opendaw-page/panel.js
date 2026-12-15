@@ -63,6 +63,8 @@ var OpenDAWPanel = (() => {
         const views = []
         const lastText = new Map()
         const dragging = new Set()
+        const elements = new Map()
+        const editing = {input: null}
         const update = () => views.forEach(view => view())
         // a value as a knob position and back
         const unitOf = (p, value) => p.kind === "range" ? value : (value - p.low) / (p.high - p.low)
@@ -70,6 +72,49 @@ var OpenDAWPanel = (() => {
         // every value a parameter can show, for the width of its readout
         const allValues = p => p.kind === "range" ? Array.from({length: 101}, (_, index) => index / 100)
             : Array.from({length: Math.min(p.high - p.low, 1000) + 1}, (_, index) => p.low + index)
+
+        // A typed value on a double click: the host's generic WCLAP entry works in normalised 0..1 and reads a
+        // trailing "%" as the normalised unit, so "0%" on a bipolar percentage lands on the minimum. A parameter
+        // that declares `parse(text) -> 0..1` gets the panel's own entry, in the unit the plugin displays.
+        const beginEdit = (key, element, p) => {
+            if (editing.input !== null) {editing.input.remove()}
+            const rect = element.getBoundingClientRect()
+            const input = document.createElement("input")
+            input.type = "text"
+            input.className = "value-entry"
+            input.value = (lastText.get(key) ?? text(key, get(key)) ?? "").trim()
+            Object.assign(input.style, {
+                left: `${rect.left + rect.width / 2}px`, top: `${rect.top}px`,
+                width: `${Math.max(46, rect.width + 8)}px`, height: `${Math.max(16, rect.height)}px`,
+                transform: "translateX(-50%)"
+            })
+            document.body.append(input)
+            input.focus()
+            input.select()
+            let closed = false
+            const close = apply => {
+                if (closed) {return}
+                closed = true
+                if (apply) {
+                    const value = p.parse(input.value, p)
+                    if (typeof value === "number" && Number.isFinite(value)) {
+                        host.begin(p.id)
+                        set(key, clamp(value, 0, 1))
+                        host.end(p.id)
+                    }
+                }
+                input.remove()
+                if (editing.input === input) {editing.input = null}
+            }
+            input.addEventListener("keydown", event => {
+                event.stopPropagation()
+                if (event.key === "Enter") {event.preventDefault(); close(true)}
+                else if (event.key === "Escape") {event.preventDefault(); close(false)}
+            })
+            input.addEventListener("blur", () => close(false))
+            input.addEventListener("pointerdown", event => event.stopPropagation())
+            editing.input = input
+        }
 
         // a vertical drag on the element changes a range parameter, one gesture; Shift or Alt for fine steps;
         // hovering reports the parameter, so openDAW's menu and value entry work on it
@@ -79,6 +124,8 @@ var OpenDAWPanel = (() => {
             element.addEventListener("pointerdown", () => host.hover(p.id), {capture: true})
             element.addEventListener("pointerdown", event => {
                 if (event.button !== 0 || event.ctrlKey || drag !== null) {return}
+                // a parameter with its own typed entry (see beginEdit) must not also open the host's normalised one
+                if (p.parse !== undefined) {host.hover(null)}
                 // steps drag too (up and down), as a knob does: an unmoved press still steps forward
                 element.setPointerCapture(event.pointerId)
                 drag = {pointerId: event.pointerId, unit: unitOf(p, get(key)), steps: p.kind === "steps", moved: false,
@@ -133,6 +180,7 @@ var OpenDAWPanel = (() => {
             const element = document.createElement("div")
             element.className = "control"
             element.dataset.key = key
+            elements.set(key, element)
             const view = knobView(size, p.bipolar === true)
             const label = Object.assign(document.createElement("div"), {className: "label", textContent: p.label})
             const readout = Object.assign(document.createElement("div"), {className: "readout"})
@@ -178,6 +226,7 @@ var OpenDAWPanel = (() => {
             const element = document.createElement("div")
             element.className = "parameter"
             element.dataset.key = key
+            elements.set(key, element)
             element.innerHTML = `<span class="name"></span><span class="value"></span>`
             element.querySelector(".name").textContent = p.label
             const value = element.querySelector(".value")
@@ -304,6 +353,21 @@ var OpenDAWPanel = (() => {
             screen.append(element)
             return element
         }
+
+        // A double click on a control with its own parser opens the panel's value entry. This listener runs in the
+        // capture phase on window (registered before the host's frame shim), so the host does not also open its
+        // normalised entry for the same gesture.
+        addEventListener("dblclick", event => {
+            const target = event.target
+            const element = target instanceof Element ? target.closest(".control, .parameter") : null
+            if (element === null) {return}
+            const key = element.dataset.key
+            const p = key === undefined ? undefined : param(key)
+            if (p === undefined || p.parse === undefined) {return}
+            event.preventDefault()
+            event.stopImmediatePropagation()
+            beginEdit(key, element, p)
+        }, true)
 
         return {knob, choice, choiceRow, row, toggle, control, layout, corner, update, dragging}
     }

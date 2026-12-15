@@ -3,6 +3,9 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "SpectralEngine.h"
 #include "UiHistory.h"
+#ifdef SPECTRALSTRETCH_UI
+#include "web_display.h"
+#endif
 
 class SpectralStretchAudioProcessor : public juce::AudioProcessor,
                                      private juce::Timer
@@ -56,7 +59,7 @@ public:
     int getAppliedFFTSize() const;         // engine.getFFTSize()
     int getEngineHop() const;              // engine.getHopSize()
     int getEngineLatencySamples() const;   // engine.getLatencySamples()
-    int getBankSize() const;               // configured partial count (2..512, the `bankSize` choice)
+    int getBankSize() const;               // configured partial count (2..2048, the `bankSize` choice)
     // The hop divisor choice index (0 = Fine N/64, 1 = Normal N/32, 2 = Coarse N/16)
     // the engine is currently prepared with. Message-thread readout/seam, like appliedFftIndex.
     int getAppliedHopIndex() const noexcept { return appliedHopIndex; }
@@ -115,7 +118,11 @@ public:
     // keeps the analysis/content-time mapping.
     bool isTransportFollowing() const noexcept
     {
+#ifdef SPECTRALSTRETCH_UI
+        return webdisplay::transportFollowing();
+#else
         return transportFollowing.load (std::memory_order_acquire);
+#endif
     }
     // Audible locate to an absolute input sample (clamped to the retained history).
     // Returns false when FREE RUN is off. Fades the wet in from silence after the jump.
