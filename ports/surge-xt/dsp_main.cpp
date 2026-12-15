@@ -134,7 +134,7 @@ const juce::webclap::ClapPluginInfo& juce::webclap::getClapPluginInfo()
         "Surge XT",
         "Surge Synth Team",
         "https://surge-synthesizer.github.io/",
-        "1.4.0",
+        "1.4.0.1", // upstream 1.4.0, the port's first revision
         "Hybrid synthesizer",
         features,
         "/ui/index.html",
