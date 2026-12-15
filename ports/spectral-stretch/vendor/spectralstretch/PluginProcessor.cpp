@@ -120,6 +120,31 @@ namespace
         // equivalent slope in dB per octave.
         return juce::String (6.02f * value, 1) + " dB/oct";
     }
+
+    // Typed text back to a value, in the unit the text functions above display, for the
+    // parameters whose stored value is not the number shown (a host's value entry).
+    inline bool isOff (const juce::String& text) { return text.trim().equalsIgnoreCase ("off"); }
+
+    inline float cutoffFromText (const juce::String& text)
+    {
+        return isOff (text) ? 0.0f : juce::jlimit (0.0f, 1.0f, juce::Decibels::decibelsToGain (text.getFloatValue(), -100.0f));
+    }
+
+    inline float releaseFromText (const juce::String& text)
+    {
+        const float seconds = juce::jlimit (0.0f, ss::kReleaseMaxSecs, text.getFloatValue());
+        return std::log (seconds / ss::kReleaseMaxSecs * (std::exp (ss::kReleaseCurveA) - 1.0f) + 1.0f) / ss::kReleaseCurveA;
+    }
+
+    inline int holdFromText (const juce::String& text)
+    {
+        if (isOff (text)) return 0;
+        // "1/8" or "8": the denominator of the binary note value, 1/1 at index 12
+        const auto denominator = text.containsChar ('/') ? text.fromFirstOccurrenceOf ("/", false, false).getFloatValue()
+                                                         : text.getFloatValue();
+        if (! (denominator >= 1.0f)) return 0;
+        return juce::jlimit (1, ss::kHoldDivisions, ss::kHoldDivisions - juce::roundToInt (std::log2 (denominator)));
+    }
 }
 
 //==============================================================================
@@ -298,13 +323,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout SpectralStretchAudioProcesso
                                            "1/128", "1/64", "1/32", "1/16", "1/8",
                                            "1/4", "1/2", "1/1" };
             return juce::String (names[juce::jlimit (0, ss::kHoldDivisions, v)]);
-        })));
+        }).withValueFromStringFunction ([] (const juce::String& t) { return holdFromText (t); })));
 
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "release", 1 }, "Partial Release",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel ("s")
-            .withStringFromValueFunction ([] (float v, int) { return releaseText (v); })));
+            .withStringFromValueFunction ([] (float v, int) { return releaseText (v); })
+            .withValueFromStringFunction ([] (const juce::String& t) { return releaseFromText (t); })));
 
     // Pluck / per-harmonic decay (report §2.7): the partial release time becomes a
     // function of the partial's rank. Fade (tau = release/(1+a*h)) makes the high
@@ -334,13 +360,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout SpectralStretchAudioProcesso
             juce::ParameterID { "cutoff", 1 }, "Cutoff",
             cutoffRange, 0.0f,
             juce::AudioParameterFloatAttributes().withLabel ("dB")
-                .withStringFromValueFunction ([] (float v, int) { return cutoffText (v); })));
+                .withStringFromValueFunction ([] (float v, int) { return cutoffText (v); })
+                .withValueFromStringFunction ([] (const juce::String& t) { return cutoffFromText (t); })));
     }
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "balance", 1 }, "Weak/Strong Balance",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.0f), 1.0f,
         juce::AudioParameterFloatAttributes().withLabel ("%")
-            .withStringFromValueFunction ([] (float v, int) { return percentText (v * 100.0f); })));
+            .withStringFromValueFunction ([] (float v, int) { return percentText (v * 100.0f); })
+            .withValueFromStringFunction ([] (const juce::String& t) { return t.getFloatValue() / 100.0f; })));
 
     // Spectral comb: a per-partial AMPLITUDE notch pattern that is
     // a function of each partial's frequency (gain = 1 - depth*0.5*(1 - cos(...))). Sweep =
@@ -379,13 +407,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout SpectralStretchAudioProcesso
         juce::ParameterID { "blurTension", 1 }, "Blur Tension",
         juce::NormalisableRange<float> (-1.0f, 0.9999f, 0.01f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel ("%")
-            .withStringFromValueFunction ([] (float v, int) { return signedPercentText (v * 100.0f); })));
+            .withStringFromValueFunction ([] (float v, int) { return signedPercentText (v * 100.0f); })
+            .withValueFromStringFunction ([] (const juce::String& t) { return t.getFloatValue() / 100.0f; })));
 
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "spectralTilt", 1 }, "Spectral Tilt",
         juce::NormalisableRange<float> (-2.0f, 2.0f, 0.01f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel ("dB/oct")
-            .withStringFromValueFunction ([] (float v, int) { return tiltText (v); })));
+            .withStringFromValueFunction ([] (float v, int) { return tiltText (v); })
+            .withValueFromStringFunction ([] (const juce::String& t) { return t.getFloatValue() / 6.02f; })));
 
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
         juce::ParameterID { "phaseDecorrelation", 1 }, "Phase Decorrelation",
