@@ -6,7 +6,8 @@
 
       - the on-screen keyboard plays into the processor's keyboardState: forwarded as midi frames
       - the output meter reads rmsValue: filled from the DSP side's meter frames
-      - polyphony is a setting outside state and parameters: sent as a polyphony frame when it changes
+      - polyphony is not a parameter: it comes with the DSP side's state, a change in the editor goes out as a
+        polyphony frame
       - picking a factory program: sent as a program frame ahead of the program's values, so the DSP side loads
         it the way a native host would (see ripplerx_frames.h), and a reopened editor shows the program's name
       - UI scale is a transform on the editor: the window takes the scaled size
@@ -25,6 +26,7 @@
 #include <juce_webclap/juce_webclap_bridge.h>
 
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
 #include "ripplerx_frames.h"
 #include "WebFonts.h"
 
@@ -66,7 +68,7 @@ struct App
     std::unique_ptr<juce::webclap::ProcessorBridge> bridge;
     std::unique_ptr<Window> window;
     int lastWidth = 0, lastHeight = 0;
-    int sentPolyphony = -1, knownProgram = -1;
+    int sentPolyphony = -1, shownPolyphony = -1, knownProgram = -1;
     float lastScale = 1.0f;
     double pixelRatio = 1.0, startTime = -1.0;
 };
@@ -102,6 +104,12 @@ void syncNonParameterState()
         app->sentPolyphony = p.polyphony;
         const auto voices = (int32_t) p.polyphony;
         app->bridge->sendPluginFrame (ripplerx_webclap::polyphony, &voices, sizeof (voices));
+    }
+
+    if (p.polyphony != app->shownPolyphony && app->window != nullptr)
+    {
+        app->shownPolyphony = p.polyphony;
+        static_cast<RipplerXAudioProcessorEditor&> (*app->window->editor).updatePolyMenu();
     }
 
     // Goes out now, the program's values with the next flush
@@ -150,11 +158,16 @@ EMSCRIPTEN_KEEPALIVE int wclap_ui_init (double pixelRatio)
     app->processor->setRateAndBufferSizeDetails (48000.0, 512);
     app->processor->prepareToPlay (48000.0, 512);
     app->knownProgram = app->processor->currentProgram;
+    app->sentPolyphony = app->processor->polyphony;
     app->lastScale = app->processor->scale;
 
     app->bridge = std::make_unique<juce::webclap::ProcessorBridge> (*app->processor, sendToHost);
     app->bridge->forwardKeyboard (app->processor->keyboardState);
-    app->bridge->onRemoteState = [] { app->knownProgram = app->processor->currentProgram; };
+    app->bridge->onRemoteState = []
+    {
+        app->knownProgram = app->processor->currentProgram;
+        app->sentPolyphony = app->processor->polyphony;
+    };
     app->bridge->onPluginFrame = [] (juce::uint8 type, const juce::uint8* payload, size_t size)
     {
         if (type == ripplerx_webclap::meter && size == sizeof (float))

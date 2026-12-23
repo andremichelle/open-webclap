@@ -69,7 +69,7 @@ const juce::webclap::ClapPluginInfo& juce::webclap::getClapPluginInfo()
         "RipplerX",
         "Tilr",
         "https://github.com/tiagolr/ripplerx",
-        RIPPLERX_VERSION,
+        RIPPLERX_VERSION ".1", // upstream's version, the port's first revision
         "Physically modeled synth, the editor runs in the page",
         features,
         "/ui/index.html",

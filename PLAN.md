@@ -282,8 +282,11 @@ wrapper and `ProcessorBridge`. What its editor does beside parameters became kit
   them at the start of the next `process()`.
 - **Port frames on the AudioProcessor path.** `PageExtension` (DSP side, `juce_webclap_clap.h`) receives frames from
   type 64 on and gets an `update` call about 30 times a second while the page is open; the UI side is
-  `ProcessorBridge::sendPluginFrame` and `onPluginFrame`. RipplerX uses three: polyphony (a setting kept in a
-  settings file, not in state), the output meter, and the factory program.
+  `ProcessorBridge::sendPluginFrame` and `onPluginFrame`. RipplerX uses three: polyphony, the output meter,
+  and the factory program.
+- **Settings files do not exist here.** RipplerX keeps its voice count in a settings file, so a reopened editor sent
+  its default 8 and an export or reload started with 8 (openDAW #655). The patch puts it into the state, older states
+  have none and keep the default. `ports/ripplerx/check.mjs` runs both modules in node and checks it.
 - **Programs must load as programs.** Picking a factory program changes values in the stand-in, which reach the DSP
   side as single parameter changes. RipplerX resets a resonator's ratio when its model changes, which a native
   program load suppresses (`resetLastModels`). Applied value by value, the reset fired and overrode the program's

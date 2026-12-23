@@ -32,5 +32,6 @@ bundle_license "$BUNDLE" "$ROOT/ports/ripplerx/NOTICES.md.in" \
 
 # The archive hosts import (openDAW: Import WebCLAP...)
 python3 "$ROOT/scripts/pack-wclap.py" "$BUNDLE" "$BUILD/ripplerx.wclap.tar.gz"
+node "$ROOT/ports/ripplerx/check.mjs" "$BUNDLE"
 echo "Built $BUNDLE — try it in the test host: python3 $ROOT/scripts/serve.py $ROOT, then"
 echo "http://127.0.0.1:8123/test-host/?bundle=/build/ripplerx/web/ripplerx.wclap"

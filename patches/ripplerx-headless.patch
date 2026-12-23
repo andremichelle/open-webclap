@@ -1,3 +1,36 @@
+--- a/src/PluginEditor.cpp
++++ b/src/PluginEditor.cpp
+@@ -123,7 +123,7 @@
+     polyMenu.addItem("8", 3);
+     polyMenu.addItem("12", 4);
+     polyMenu.addItem("16", 5);
+-    polyMenu.setSelectedId(audioProcessor.polyphony == 1 ? 1 : audioProcessor.polyphony == 4 ? 2 : audioProcessor.polyphony == 8 ? 3 : audioProcessor.polyphony == 12 ? 4 : 5, NotificationType::dontSendNotification);
++    updatePolyMenu();
+     polyMenu.onChange = [this]()
+         {
+             const int value = polyMenu.getSelectedId();
+@@ -962,6 +962,11 @@
+     noiseR.get()->repaint();
+ }
+ 
++void RipplerXAudioProcessorEditor::updatePolyMenu()
++{
++    polyMenu.setSelectedId(audioProcessor.polyphony == 1 ? 1 : audioProcessor.polyphony == 4 ? 2 : audioProcessor.polyphony == 8 ? 3 : audioProcessor.polyphony == 12 ? 4 : 5, NotificationType::dontSendNotification);
++}
++
+ void RipplerXAudioProcessorEditor::resized()
+ {
+ }
+--- a/src/PluginEditor.h
++++ b/src/PluginEditor.h
+@@ -30,6 +30,7 @@
+     //==============================================================================
+     void parameterChanged (const juce::String& parameterID, float newValue) override;
+     void toggleUIComponents ();
++    void updatePolyMenu(); // WebCLAP: shows a voice count that came with a state
+     void loadTheme();
+     void paint (juce::Graphics&) override;
+     void resized() override;
 --- a/src/PluginProcessor.cpp
 +++ b/src/PluginProcessor.cpp
 @@ -855,15 +855,36 @@
@@ -37,6 +70,26 @@
  }
  
  //==============================================================================
+@@ -872,6 +893,7 @@
+     auto mallet_type = (int)params.getRawParameterValue("mallet_type")->load();
+     auto state = params.copyState();
+     state.setProperty("currentProgram", currentProgram, nullptr);
++    state.setProperty("polyphony", polyphony, nullptr); // WebCLAP: there is no settings file to keep it
+ 
+     if (mallet_type == kUserFile && malletSampler->isUserFile) {
+         juce::MemoryOutputStream mo;
+@@ -901,6 +923,11 @@
+             if (state.hasProperty("currentProgram")) {
+                 currentProgram = static_cast<int>(state.getProperty("currentProgram"));
+             }
++            // WebCLAP: older states have none and leave it as it is
++            if (state.hasProperty("polyphony")) {
++                polyphony = juce::jlimit(1, globals::MAX_POLYPHONY, static_cast<int>(state.getProperty("polyphony")));
++                paramChanged = true; // the next block prepares voices that were not in use
++            }
+             // migrate a_cut and b_cut to new normalized range
+             auto a_cut = state.getChildWithProperty("id", "a_cut");
+             if (a_cut.isValid()) {
 --- a/src/PluginProcessor.h
 +++ b/src/PluginProcessor.h
 @@ -90,6 +90,10 @@
