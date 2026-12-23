@@ -24,6 +24,8 @@ cap; text is small and quiet, and the colour says what it is (a name, a value, s
   so the panel is seamless. Nothing else has a background.
 - **Padding as the stock devices'**: 8 px top and bottom, 4 px at the sides.
 - **Groups 16 px apart**: the display, the knobs, the parameter rows. Within the knobs, columns 10 px apart.
+- **Room for the name.** As narrow as the controls allow, but wide enough that openDAW's device header shows the whole
+  name. The preview draws no such header: check it in openDAW Studio.
 - **One fixed width**, declared by the plugin (`get_width(176)` and `opendaw:device-panel-width:<width>`), measured
   from the page's own content with its font loaded. The page sets the card to that width; its preview warns when
   the content outgrows it.
