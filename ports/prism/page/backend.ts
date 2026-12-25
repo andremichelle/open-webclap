@@ -7,6 +7,8 @@
 // more than once), and every page receives every message. There is no window: upstream's settings panel below the
 // scope (prismSettingsPanel, a resize) does not happen, the device panel shows the settings beside the scope.
 
+import {createDefaultTheme, serializeThemeFile} from "../shared/themeState"
+
 const SCOPES = ["spectrum", "oscilloscope", "vectorscope", "spectrogram", "vumeter", "lufsmeter", "waveform", "waterfall"]
 const FRAME_EVENTS = SCOPES.map(scope => `${scope}Frame`)
 
@@ -25,6 +27,15 @@ const hosted = window.parent !== window
 type Listener = (payload: unknown) => void
 const listeners = new Map<number, {event: string, listener: Listener}>()
 let nextListener = 1
+
+// Prism's theme with openDAW's device panel colour (--page in modules/opendaw-page) where it has black
+const PANEL_BACKGROUND = "rgb(26, 32, 35)"
+const themeFile = (): string => {
+    const theme = createDefaultTheme()
+    theme.app.background = PANEL_BACKGROUND
+    theme.scopes.background = PANEL_BACKGROUND
+    return serializeThemeFile(theme)
+}
 
 const dispatch = (event: string, payload: unknown): void => {
     for (const entry of [...listeners.values()]) {if (entry.event === event) {entry.listener(payload)}}
@@ -165,6 +176,7 @@ const backend = {
         const value = (payload ?? {}) as Record<string, unknown>
         switch (event) {
             case "prismReady":
+                dispatch("prismAppDefaults", {themeFile: themeFile()})
                 post(message(PAGE_READY))
                 if (!polling) {
                     polling = true

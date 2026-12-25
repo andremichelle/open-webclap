@@ -106,3 +106,9 @@ html.prism-panel[data-scope="spectrum"] {--prism-row-gap: 8px; --prism-padding: 
   font-size: 8px;
   letter-spacing: 0.06em;
 }
+
+/* openDAW's device panel colour behind the scopes and their settings, not upstream's black (upstream's styles come later,
+   hence the class; the theme from backend.ts paints the canvases) */
+html.prism-panel, html.prism-panel body, html.prism-panel #root {
+  background: rgb(26, 32, 35);
+}
